@@ -1,0 +1,116 @@
+name: TradingView Analysis Bot
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: tradingview-bot
+  cancel-in-progress: false
+
+jobs:
+  check-previous-run:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+
+    steps:
+      - name: Check if previous workflow is still running
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CURRENT_RUN_ID="${{ github.run_id }}"
+
+          IN_PROGRESS_RUNS=$(curl -s \
+            -H "Authorization: token $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs?status=in_progress&per_page=100" \
+            | jq -r --arg CURRENT "$CURRENT_RUN_ID" '.workflow_runs[] | select(.id != ($CURRENT | tonumber)) | .id')
+
+          if [ -n "$IN_PROGRESS_RUNS" ]; then
+            echo "Previous workflow still running."
+            echo "should_run=false" >> $GITHUB_OUTPUT
+          else
+            echo "No previous workflow running."
+            echo "should_run=true" >> $GITHUB_OUTPUT
+          fi
+
+  run-bot:
+    needs: check-previous-run
+    if: needs.check-previous-run.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+
+          cat > ~/.ssh/config << EOF
+          Host github.com
+            HostName github.com
+            User git
+            IdentityFile ~/.ssh/id_ed25519
+            IdentitiesOnly yes
+          EOF
+
+          chmod 600 ~/.ssh/config
+
+      - name: Clone Private Repository
+        run: |
+          git clone git@github.com:sandeeptuduop-lang/trading_view_analysis_bot_7.git private_repo
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Google Chrome
+        run: |
+          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get update
+          sudo apt-get install -y ./google-chrome-stable_current_amd64.deb
+
+      - name: Verify Chrome
+        run: |
+          google-chrome --version
+
+      - name: Install Tesseract OCR
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr
+
+      - name: Install Python Packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install selenium webdriver-manager gspread oauth2client pyotp opencv-python-headless pytesseract numpy
+
+      - name: Run TradingView Bot
+        env:
+          TV_EMAIL: ${{ secrets.TV_EMAIL }}
+          TV_PASSWORD: ${{ secrets.TV_PASSWORD }}
+          TV_2FA_SECRET: ${{ secrets.TV_2FA_SECRET }}
+          GOOGLE_SERVICE_ACCOUNT: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
+        run: |
+          cd private_repo
+          python main.py
+
+      - name: Upload Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-artifacts-${{ github.run_id }}
+          path: |
+            private_repo/artifacts/**/*
+          retention-days: 7
+
+      - name: List Artifact Files
+        if: always()
+        run: |
+          find private_repo/artifacts -type f | head -20 || echo "No artifacts found"
